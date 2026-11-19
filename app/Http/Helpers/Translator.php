@@ -106,6 +106,10 @@ class Translator
             // Load files into collections
             $this->sourceCollection = $this->createCollectionFromFile($this->fullSourceLanguagePath);
             $this->destinationCollection = $this->createCollectionFromFile($this->fullDestinationLanguagePath);
+            if ($this->destinationCollection->isEmpty()) {
+                $this->error = 'There are no untranslated strings in the destination language for this project.';
+                return;
+            }
 
             // Replace destination language translations with original language strings
             $destinationCollection = $this->searchAndReplaceStrings($this->sourceCollection, $this->destinationCollection);
@@ -118,7 +122,7 @@ class Translator
             $this->fullOutcomePath = $this->getFullOutcomePath();
             $this->fileNameToReturn = $this->getFileNameToReturn();
             $this->writeInDestinationFile($destinationCollection, $this->fullOutcomePath, $this->fullDestinationLanguagePath);
-        } catch (Exception $exception) {
+        } catch (Throwable $exception) {
             if ($this->error === null) {
                 $this->error = 'Error in the translate method: ' . $exception->getMessage();
             }
@@ -346,7 +350,9 @@ class Translator
             foreach (array_slice($rows, 13) as $row) {
                 // Instantiate the new block with each empty line
                 if (trim($row) === '') {
-                    $coleccion->push($myTranslationBlock);
+                    if ($myTranslationBlock->msgid !== null) {
+                        $coleccion->push($myTranslationBlock);
+                    }
                     $myTranslationBlock = new TranslationBlock();
                 }
                 // Comment
@@ -385,8 +391,11 @@ class Translator
                     continue;
                 }
             }
-            // Add the last element to the collection
-            $coleccion->push($myTranslationBlock);
+            // Add the last element to the collection. Blocks without msgid (empty lines at
+            // the end, or a file with only the header) are not strings to translate.
+            if ($myTranslationBlock->msgid !== null) {
+                $coleccion->push($myTranslationBlock);
+            }
             return $coleccion;
         } catch (Exception $exception) {
             $this->error = 'Error in the createCollectionFromFile method: ' . $exception->getMessage();

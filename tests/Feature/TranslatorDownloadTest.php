@@ -115,6 +115,23 @@ class TranslatorDownloadTest extends TestCase
         Http::assertSentCount(2);
     }
 
+    public function testReportsADestinationWithoutUntranslatedStrings(): void
+    {
+        $header = "# Translation\n# License\nmsgid \"\"\nmsgstr \"\"\n\"PO-Revision-Date: 2026-11-19\\n\"\n"
+            . "\"MIME-Version: 1.0\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n"
+            . "\"Content-Transfer-Encoding: 8bit\\n\"\n\"Plural-Forms: nplurals=2; plural=n != 1;\\n\"\n"
+            . "\"X-Generator: GlotPress/4.1.0\\n\"\n\"Language: es_VE\\n\"\n\"Project-Id-Version: Test\\n\"\n";
+        Http::fake([
+            'translate.wordpress.org/*/es/default/*' => Http::response($header . "\nmsgid \"Hello\"\nmsgstr \"Hola\"\n", 200),
+            'translate.wordpress.org/*' => Http::response($header, 200),
+        ]);
+
+        $translator = $this->makeTranslator();
+        $translator->translate();
+
+        $this->assertSame('There are no untranslated strings in the destination language for this project.', $translator->error);
+    }
+
     public function testTheFormIsRateLimitedPerIp(): void
     {
         $form = ['translationType' => 'plugin'];

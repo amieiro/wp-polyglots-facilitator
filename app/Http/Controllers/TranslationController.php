@@ -65,7 +65,7 @@ class TranslationController extends Controller
             );
             $translator->translate();
             if ($translator->error === null) {
-                return response()->download($translator->fullOutcomePath, $translator->fileNameToReturn);
+                return response()->download($translator->fullOutcomePath, $translator->fileNameToReturn)->deleteFileAfterSend();
             }
             $validator->errors()->add('global-errors', $translator->error);
             return redirect()->back()->withErrors($validator)->withInput();
