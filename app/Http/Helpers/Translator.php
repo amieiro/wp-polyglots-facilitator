@@ -10,11 +10,26 @@ ini_set('max_execution_time', '180');
 use App\Http\Helpers\TranslationBlock;
 use App\Models\WordTranslation;
 use Exception;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Http;
+use Throwable;
 
 class Translator
 {
+    /** Seconds a downloaded .po file is reused before downloading it again. */
+    protected const PO_FILE_CACHE_SECONDS = 600;
+
+    /** Timeout for each request to translate.wordpress.org. */
+    protected const HTTP_TIMEOUT_SECONDS = 60;
+
+    /** Wait before each retry (one retry per entry) after a 429 or a 5xx response. */
+    protected const HTTP_RETRY_BACKOFF_MILLISECONDS = [2000, 5000];
+
+    protected const USER_AGENT = 'WP Polyglots Facilitator (+https://wp-polyglots-facilitator.jesusamieiro.com)';
+
     protected $translationType;
     protected $translationFrom;
     protected $slug;
@@ -123,16 +138,16 @@ class Translator
                 case 'plugin':
                     $this->urlBase = 'https://translate.wordpress.org/projects/wp-plugins/';
                     $this->urlSourceLanguageFile = $this->urlBase . $this->slug . '/' . $this->translationFrom . $this->readme . '/' . $this->originalLanguage . '/' . $this->originalLanguageVariation . '/export-translations/';
-                    $this->sourceLanguageFile = 'wp-plugins-' . $this->slug . '-' . $this->translationFrom . '-' . $this->originalLanguage . '-' . $this->originalLanguageVariation . '.po';
+                    $this->sourceLanguageFile = 'wp-plugins-' . $this->slug . '-' . $this->translationFrom . $this->readme . '-' . $this->originalLanguage . '-' . $this->originalLanguageVariation . '.po';
                     $this->urlDestinationLanguageFile = $this->urlBase . $this->slug . '/' . $this->translationFrom . $this->readme . '/' . $this->destinationLanguage . '/' . $this->destinationLanguageVariation . '/export-translations/?filters%5Bstatus%5D=untranslated';
-                    $this->destinationLanguageFile = 'wp-plugins-' . $this->slug . '-' . $this->translationFrom . '-' . $this->destinationLanguage . '-' . $this->destinationLanguageVariation . '.po';
+                    $this->destinationLanguageFile = 'wp-plugins-' . $this->slug . '-' . $this->translationFrom . $this->readme . '-' . $this->destinationLanguage . '-' . $this->destinationLanguageVariation . '-untranslated.po';
                     break;
                 case 'theme':
                     $this->urlBase = 'https://translate.wordpress.org/projects/wp-themes/';
                     $this->urlSourceLanguageFile = $this->urlBase . $this->slug . '/' . $this->originalLanguage . '/' . $this->originalLanguageVariation . '/export-translations/';
                     $this->sourceLanguageFile = 'wp-themes-' . $this->slug . '-' . $this->originalLanguage . '-' . $this->originalLanguageVariation . '.po';
                     $this->urlDestinationLanguageFile = $this->urlBase . $this->slug . '/' . $this->destinationLanguage . '/' . $this->destinationLanguageVariation . '/export-translations/?filters%5Bstatus%5D=untranslated';
-                    $this->destinationLanguageFile = 'wp-themes-' . $this->slug . '-' . $this->destinationLanguage . '-' . $this->destinationLanguageVariation . '.po';
+                    $this->destinationLanguageFile = 'wp-themes-' . $this->slug . '-' . $this->destinationLanguage . '-' . $this->destinationLanguageVariation . '-untranslated.po';
                     break;
                 case 'pattern':
                     $this->urlBase = 'https://translate.wordpress.org/projects/patterns/core/';
@@ -206,29 +221,110 @@ class Translator
                 $this->urlSourceLanguageFile = $this->urlBase . $this->originalLanguage . '/' . $this->originalLanguageVariation . '/export-translations/';
                 $this->sourceLanguageFile = $this->translationType . '-' . $this->originalLanguage . '-' . $this->originalLanguageVariation . '.po';
                 $this->urlDestinationLanguageFile = $this->urlBase . $this->destinationLanguage . '/' . $this->destinationLanguageVariation . '/export-translations/?filters%5Bstatus%5D=untranslated';
-                $this->destinationLanguageFile = $this->translationType . '-' . $this->destinationLanguage . '-' . $this->destinationLanguageVariation . '.po';
+                $this->destinationLanguageFile = $this->translationType . '-' . $this->destinationLanguage . '-' . $this->destinationLanguageVariation . '-untranslated.po';
             }
             $this->fullSourceLanguagePath = storage_path('app/' . $this->sourceLanguageFile);
             $this->sourceLanguagePath = 'app/' . $this->sourceLanguageFile;
             $this->destinationLanguagePath = 'app/' . $this->destinationLanguageFile;
             $this->fullDestinationLanguagePath = storage_path('app/' . $this->destinationLanguageFile);
 
-            $fileHeadersSourceLanguageFile = @get_headers($this->urlSourceLanguageFile);
-            $fileHeadersDestinationLanguageFile = @get_headers($this->urlDestinationLanguageFile);
-            if ((strpos($fileHeadersSourceLanguageFile[0], '200', 0) !== false) && (strpos($fileHeadersDestinationLanguageFile[0], '200', 0) !== false)) {
-	            ini_set('user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/101.0.4951.54 Safari/537.36');
-	            file_put_contents(storage_path($this->sourceLanguagePath), fopen($this->urlSourceLanguageFile, 'r'));
-                file_put_contents(storage_path($this->destinationLanguagePath), fopen($this->urlDestinationLanguageFile, 'r'));
-            } elseif ( ! str_contains( $fileHeadersSourceLanguageFile[0], '200' ) ) {
-                $this->error = 'Original file not found. URL: ' . $this->urlSourceLanguageFile . '\n\n' . json_encode(get_headers($this->urlSourceLanguageFile));
-                throw new Exception($this->error);
-            }
+            $this->downloadPoFile($this->urlSourceLanguageFile, $this->fullSourceLanguagePath, 'original');
+            $this->downloadPoFile($this->urlDestinationLanguageFile, $this->fullDestinationLanguagePath, 'destination');
         } catch (Exception $exception) {
             if ($this->error === null) {
                 $this->error = 'Error in the downloadPoFiles method: ' . $exception->getMessage() ;
             }
             throw new Exception($this->error);
         }
+    }
+
+    /**
+     * Download one .po file from translate.wordpress.org to the local storage.
+     *
+     * A local copy younger than PO_FILE_CACHE_SECONDS is reused, so repeated
+     * requests for the same project do not hit translate.wordpress.org again.
+     *
+     * @param string $url
+     * @param string $path Full local path where the file is stored.
+     * @param string $label 'original' or 'destination', used in the error messages.
+     * @throws Exception
+     */
+    protected function downloadPoFile(string $url, string $path, string $label): void
+    {
+        clearstatcache(true, $path);
+        if (is_file($path) && filesize($path) > 0 && (time() - filemtime($path)) < self::PO_FILE_CACHE_SECONDS) {
+            return;
+        }
+
+        try {
+            $response = Http::withUserAgent(self::USER_AGENT)
+                ->timeout(self::HTTP_TIMEOUT_SECONDS)
+                ->retry(
+                    self::HTTP_RETRY_BACKOFF_MILLISECONDS,
+                    0,
+                    fn (Throwable $exception): bool => $exception instanceof RequestException
+                        && $this->isRetryableStatus($exception->response->status()),
+                    false
+                )
+                ->get($url);
+        } catch (ConnectionException $exception) {
+            $this->error = 'Could not connect to translate.wordpress.org to download the ' . $label . ' file. Please, try again in a few minutes. URL: ' . $url;
+            throw new Exception($this->error);
+        }
+
+        $status = $response->status();
+        if ($status === 429) {
+            $this->error = 'translate.wordpress.org is limiting the requests from this server (HTTP 429 Too Many Requests). '
+                . 'Please, try again ' . $this->retryAfterText($response->header('Retry-After')) . '. URL: ' . $url;
+            throw new Exception($this->error);
+        }
+        if ($status === 404) {
+            $this->error = 'The ' . $label . ' file was not found (HTTP 404). Check the project type, the slug and the language. URL: ' . $url;
+            throw new Exception($this->error);
+        }
+        if (!$response->successful()) {
+            $this->error = 'Error downloading the ' . $label . ' file (HTTP ' . $status . '). URL: ' . $url;
+            throw new Exception($this->error);
+        }
+
+        // Write to a temporary file and rename it, so a concurrent request never reads a half-written file.
+        $temporaryPath = $path . '.' . bin2hex(random_bytes(8)) . '.tmp';
+        if (file_put_contents($temporaryPath, $response->body()) === false || !rename($temporaryPath, $path)) {
+            @unlink($temporaryPath);
+            $this->error = 'Could not save the ' . $label . ' file in the local storage.';
+            throw new Exception($this->error);
+        }
+    }
+
+    /**
+     * HTTP status codes that are worth retrying.
+     */
+    protected function isRetryableStatus(int $status): bool
+    {
+        return $status === 429 || $status >= 500;
+    }
+
+    /**
+     * Human readable "when to try again" text from a Retry-After header (seconds or HTTP date).
+     */
+    protected function retryAfterText(?string $retryAfter): string
+    {
+        $seconds = null;
+        if ($retryAfter !== null && $retryAfter !== '') {
+            if (ctype_digit(trim($retryAfter))) {
+                $seconds = (int) trim($retryAfter);
+            } elseif (($timestamp = strtotime($retryAfter)) !== false) {
+                $seconds = max(0, $timestamp - time());
+            }
+        }
+        if ($seconds === null) {
+            return 'in a few minutes';
+        }
+        if ($seconds < 60) {
+            return 'in ' . max(1, $seconds) . ' seconds';
+        }
+
+        return 'in ' . (int) ceil($seconds / 60) . ' minutes';
     }
 
     /**
