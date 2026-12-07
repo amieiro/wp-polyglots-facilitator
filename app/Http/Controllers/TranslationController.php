@@ -70,8 +70,10 @@ class TranslationController extends Controller
             $validator->errors()->add('global-errors', $translator->error);
             return redirect()->back()->withErrors($validator)->withInput();
         } catch (\Exception $exception) {
-            echo $exception;
-            return redirect()->back();
+            // Log the details; never print a stack trace to the visitor.
+            report($exception);
+            $validator->errors()->add('global-errors', 'Unexpected error while generating the .po file. Please, try again later.');
+            return redirect()->back()->withErrors($validator)->withInput();
         }
     }
 }
